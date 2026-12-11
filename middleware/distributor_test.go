@@ -365,10 +365,11 @@ func TestDistributeModelAvailability(t *testing.T) {
 					tokenGroups              []string
 					status                   int
 					lookupFailure            bool
+					anthropic404             bool
 				}{
 					{name: "unknown", group: "default", model: "unknown", status: http.StatusNotFound},
-					{name: "other group only", path: "/v1/messages", group: "default", model: "private-only", status: http.StatusNotFound},
-					{name: "manually disabled", path: "/v1/messages", group: "vip", model: "deepseek-flash", status: http.StatusServiceUnavailable},
+					{name: "other group only", path: "/v1/messages", group: "default", model: "private-only", status: http.StatusNotFound, anthropic404: true},
+					{name: "manually disabled", path: "/v1/messages", group: "vip", model: "deepseek-flash", status: http.StatusNotFound, anthropic404: true},
 					{name: "automatically disabled", group: "default", model: "auto-paused", status: http.StatusServiceUnavailable},
 					{name: "normalized model in later auto group", group: "auto", model: "deepseek-flash@effort:max", status: http.StatusServiceUnavailable},
 					{name: "restricted auto groups", group: "auto", tokenGroups: []string{"default"}, model: "deepseek-flash", status: http.StatusNotFound},
@@ -408,7 +409,12 @@ func TestDistributeModelAvailability(t *testing.T) {
 						w := httptest.NewRecorder()
 						router.ServeHTTP(w, req)
 						require.Equal(t, tc.status, w.Code, w.Body.String())
-						if tc.status == http.StatusNotFound {
+						if tc.anthropic404 {
+							// /v1/messages routes every channel-selection failure to the
+							// official Anthropic 404 not_found_error shape (spec §2.7).
+							assert.Contains(t, w.Body.String(), `"type":"not_found_error"`)
+							assert.Contains(t, w.Body.String(), "The requested resource could not be found.")
+						} else if tc.status == http.StatusNotFound {
 							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
 							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
 						}
