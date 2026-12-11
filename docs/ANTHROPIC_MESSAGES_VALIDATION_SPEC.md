@@ -1,18 +1,11 @@
-# Anthropic `/v1/messages` 官方对齐校验 —— 移植规格书（已实现版）
+# Anthropic `/v1/messages` 官方对齐校验 —— 实现规格书（已实现版）
 
-> 本文档汇总 `anthropic-api-style-v0.2.4` 分支（基于 main `bdb42e22f`）的全部改动，
-> 以及 **new-api 中已完成的移植实现**。截至 2026-09-25，文中全部规则均已落地于
+> 本文档记录 new-api 中 Anthropic `/v1/messages` 官方对齐校验的实现。文中全部规则均已落地于
 > new-api 分支 `v1.0.0-rc.24-anthropic-validation`（基于 tag `v1.0.0-rc.24`，HEAD
 > `bd0d0e541`），文档已与 new-api 源码同步——每条规则给出触发条件、官方逐字错误
-> 文案、例外情况及 **new-api 中的实现位置**，可供其他网关（如 sub2api）直接参照移植。
+> 文案、例外情况及 **new-api 中的实现位置**。
 >
-> 源实现（sub2api，规则出处）：
-> - `backend/internal/handler/gateway_anthropic_validation.go`（核心校验，约 550 行）
-> - `backend/internal/handler/gateway_handler.go`（接线点）
-> - `backend/internal/service/setting_features.go` + `domain_constants.go`（配置开关）
-> - `backend/internal/pkg/claude/constants.go`（beta 常量）
->
-> 参考实现（new-api，移植完成，本文基准）：
+> 实现（本文基准）：
 > - `relay/helper/anthropic_messages_validation.go`（核心校验 + 签名骨架/深度指纹）
 > - `relay/helper/anthropic_signature_registry.go`（签名发放注册表 + 配对指纹）
 > - `relay/channel/claude/relay-claude.go`（登记侧收割 + 流式 thinking 累积器）
@@ -34,33 +27,11 @@
 
 ## 1. 提交清单
 
-### 1.1 sub2api 源提交（时间序）
+### 1.1 提交（时间序，分支 `v1.0.0-rc.24-anthropic-validation`，基于 tag `v1.0.0-rc.24`）
 
 | 提交 | 日期 | 内容 |
 |------|------|------|
-| `7de3295a6` | 09-14 | 主体校验器 `validateAnthropicRequest`：model/max_tokens/messages/role、temperature/top_p/top_k 分家族规则、thinking.type 分模型矩阵、prefill、forced tool_choice、max_tokens 模型上限（128K/64K）、output_config.effort 枚举+分模型支持、speed=fast；413 错误类型改为 `request_too_large`；错误响应带顶层 `request_id`；count_tokens 共用校验（max_tokens 可选） |
-| `1c6a2a8d5` | 09-14 | `request_id` 采用官方 `req_` 前缀格式；响应头同时输出 `request-id`（与 body 字段同源） |
-| `98718ec24` | 09-14 | .gitignore 杂项 |
-| `e2c5b107c` | 09-16 | 校验器升级为三参 `(body, requireMaxTokens, betaHeader)`；thinking.display 枚举 + beta 门控；`disabled` + effort xhigh/max 组合拒绝；Fable/Mythos 5.x 的 disabled 按实测放宽 |
-| `f1c5a50a0` | 09-17 | `budget_tokens` 必须**严格小于** `max_tokens`（官方原文文案）；interleaved-thinking beta 豁免；count_tokens 豁免 |
-| `e62c69440` | 09-17 | thinking 签名**结构校验**（可配置默认开）：非空签名必须合法 base64 且解码 ≥32 字节，否则 400 |
-| `e62b16903` | 09-17 | **OpenAI 桥接路径**（组平台为 OpenAI-Responses 兼容时走的 `OpenAIGatewayHandler.Messages`）同样挂 `validateAnthropicRequest`，两条 `/v1/messages` 入口校验一致 |
-| `9d452bb7a` | 09-17 | max_tokens 上限修正为十进制 **128000/64000**（早期误用 128×1024=131072；实测 128001 官方 400） |
-| `38dad16dc` | 09-17 | max_tokens 超限文案改为官方 pydantic 风格逐字一致（见 R36） |
-| `3a1038097` | 09-17 | 404 模型不可用的线上错误类型统一为官方 `not_found_error`（见 §2.7） |
-| `296f3b3cb` | 09-17 | max_tokens 上限表扩至官方全部有公开规格的模型（见 R36）；新增 13 模型 × 双向断言回归 |
-| `4db39d2c5` | 09-18 | R10 位置敏感：`messages[0].role=system` → 400，中间位置 → 200（对齐真实 API）；count_tokens 渠道路径归一（`/v1/messages/count_tokens` 匹配时剥离后缀，复用 Claude Messages 渠道） |
-| `b0f2e38e5` | 09-20 | thinking 签名**深度指纹校验**：内层元数据须含 "thinking" 标识 + UUID + 模型名一致（拦跨模型重放）；外层骨架须良构且含版本标记 |
-| （2026-09-21） | 09-21 | thinking 签名**发放注册表**（§2.5b）：上游响应签名登记 + 请求侧成员校验，拦单字符篡改/跨用户重放；密码学解剖确认签名是密钥化 MAC，无密钥不可真验签 |
-| （2026-09-21） | 09-21 | 注册表升级为**签名↔thinking 文本配对绑定**（§2.5b）：thinking 块按 `sha256(sig‖"\x00"‖thinking)` 记账，拦"真签名配篡改文本"的换绑攻击；redacted_thinking 无文本仍按裸签名 |
-| （2026-09-21） | 09-21 | **骨架校验收窄**：外层 field1 版本标记改为**非必需**（§2.5）。线上实测 sonnet-5/早期 opus-4-8 真签名外层无 field1（直接从 field2 起），旧逻辑把它们误判 malformed；现只要求外层良构 + field2 内层良构，首字节篡改仍可拦 |
-| （2026-09-21） | 09-21 | 新增 **§2.5a 签名结构解剖**：五份真实样本逆向出的 protobuf 布局、AEAD 密文结论、篡改位置×拦截层对照表 |
-
-### 1.2 new-api 移植提交（时间序，分支 `v1.0.0-rc.24-anthropic-validation`，基于 tag `v1.0.0-rc.24`）
-
-| 提交 | 日期 | 内容 |
-|------|------|------|
-| `94affd303` | 09-17 | 核心校验器 `ValidateAnthropicRequest` 移植（R1–R36 全集，`relay/helper/anthropic_messages_validation.go`） |
+| `94affd303` | 09-17 | 核心校验器 `ValidateAnthropicRequest`（R1–R36 全集，`relay/helper/anthropic_messages_validation.go`） |
 | `1c31f3b0f` | 09-17 | 接线：`controller/relay.go::Relay` 在 `GetAndValidateRequest` 之前挂 `ValidateClaudeMessagesRequest`（单一挂载点覆盖 /v1/messages 与 count_tokens 两入口） |
 | `5be0352c6` | 09-17 | 加入本规格书 + 探针脚本 `test_claude5_mode_probe.sh` |
 | `501dce4db` | 09-18 | auto 分组未映射模型 → 404；网关未实质改写请求时**转发原始字节**（§2.8） |
@@ -82,7 +53,7 @@
 
 合计（`git diff v1.0.0-rc.24..HEAD`，截至 `bd0d0e541`）：25 文件，+4206 / -16。（09-26 三项改动尚未计入）
 
-**生产验证（2026-09-17，windf 节点部署 `296f3b3cb` 后实测）**：
+**生产验证（2026-09-17，windf 节点部署对应版本后实测）**：
 `claude-fable-5-1` + `max_tokens=128001` → 400 官方文案；`=131073` → 400；`=128000` → 200 正常出流。全部符合预期。
 
 ---
@@ -147,7 +118,7 @@
 † disabled 仅在 effort ≤ high 时接受，xhigh/max 组合 400（R34）。  
 ‡ between_tools 仅在 effort ≤ high 时接受（R37），且不携带任何其他字段（R38）。
 
-\* 官方文档称 Fable/Mythos 5.x 拒绝 disabled，但实测返回 200，参考实现曾按实测放宽；2026-09-18 起按官方文档收紧为 400（见 platform.claude.com/docs/en/api/errors "Thinking cannot be disabled"）。
+\* 官方文档称 Fable/Mythos 5.x 拒绝 disabled，但实测返回 200，早期版本曾按实测放宽；2026-09-18 起按官方文档收紧为 400（见 platform.claude.com/docs/en/api/errors "Thinking cannot be disabled"）。
 
 拒绝时的**官方逐字文案**（按被拒的值区分）：
 
@@ -198,7 +169,7 @@
 | R33 | effort 不在该模型支持级别内（分级表见下表） | `"output_config.effort" value "<v>" is not supported for this model` |
 | R34 | thinking.type=disabled 且 effort ∈ {xhigh, max}，**仅限 claude-opus-5 与 claude-haiku-5-5**（2026-09-26 收窄到 opus-5；2026-11-11 官方《思考功能故障排查》脚注②同时挂在 Haiku 5.5 行，扩回此一家；sonnet-5 的 disabled+xhigh 实测 200 不变）；fable-5*/mythos-5* 的 disabled 已被 thinking.type 矩阵先行 400；Opus 4.8/4.7/4.6 等更早模型 disabled+xhigh 仍 200（2026-09-18 真伪验证实测） | `"thinking.type" value "disabled" is not supported with "output_config.effort" value "<effort>" for this model` |
 
-**R33 的 effort 分级表**（源自 `backend/internal/pkg/claude/effort_catalog.go` 的 `EffortLevelsForModel`，移植时整表照抄）：
+**R33 的 effort 分级表**（实现在 `relay/helper/anthropic_messages_validation.go` 的 `effortLevelsForModel`）：
 
 | 模型家族 | 支持的 effort 级别 |
 |----------|--------------------|
@@ -220,7 +191,7 @@
 | R35 | `speed=fast` 且模型不支持 fast（2026-11-11 官方名单：fable-5-2 / mythos-5-2 / opus-5-5 GA；opus-5 / opus-4.8 研究预览，4.8 于 2026-11-30 退役；兼容点号写法 `claude-opus-4.8`） | `"speed" value "fast" is not supported for this model` |
 | R36 | max_tokens 超模型输出上限（分级表见下表） | `'max_tokens': <n> > <cap> - 'max_tokens' should be smaller than or equal to <cap>` |
 
-**R36 的 max_tokens 上限表**（源自 `gateway_anthropic_validation.go` 的 `modelMaxOutputTokens`，移植时整表照抄）：
+**R36 的 max_tokens 上限表**（实现在 `relay/helper/anthropic_messages_validation.go` 的 `modelMaxOutputTokens`）：
 
 | 模型家族 | max_tokens 上限 |
 |----------|----------------|
@@ -263,11 +234,11 @@
 | 3. 深度指纹（b0f2e38e5） | **仅 thinking** | 内层 field1（元数据容器）≥ **128 字节**且含 ASCII `"thinking"` 且含标准 UUID；内层 field5（密文主体）≥ **256 字节**；请求模型非空时元数据中的模型名必须与请求模型一致（大小写不敏感，容忍数字/`-`/`_` 边界粘连，如 "claude-opus-58"）——拦跨模型重放 | 同上 `...: signature is malformed` |
 
 - 外层包装：`messages.<i>.content.<j>: <上述文案>`
-- 设计要点（移植时务必保留）：
+- 设计要点：
   - **纯结构校验**，不做密码学验签（网关没有 Anthropic 私钥）；
   - 对"上游每轮签发新签名"天然免疫（不比历史值，只看格式）；
   - 背景事实：windf.new-api.ai 与 new-api.ai 两条 Opus 5 链路实测**都不校验签名内容**，坏签名照收 200。
-- 配置开关：settings 键 `ThinkingSignatureValidation`（new-api `setting/anthropic.go`；对应 sub2api 的 `thinking_signature_validation`），**默认开**（缺失/查询出错均按开处理，fail-open 到"校验开"），仅显式 `"false"` 关闭。
+- 配置开关：settings 键 `ThinkingSignatureValidation`（`setting/anthropic.go`），**默认开**（缺失/查询出错均按开处理，fail-open 到"校验开"），仅显式 `"false"` 关闭。
 
 ### 2.5a thinking 签名结构解剖（逆向事实，2026-09-21 五份真实样本实测）
 
@@ -370,7 +341,7 @@ outer
 ```
 
 - body 顶层 `request_id` = `"req_" + 内部 request id`；响应头 `request-id` 与之**同源同值**（404 写出器 `abortWithAnthropicNotFoundMessage` 同样如此）
-- **无 `code` 字段**（new-api 写出器只输出 type/message；sub2api 参考实现带 code，官方 Error shapes 并不要求）
+- **无 `code` 字段**（写出器只输出 type/message；官方 Error shapes 并不要求 code 字段）
 - 413（请求体超限）的 error.type = **`request_too_large`**（官方类型）
 - 官方校验错误（哨兵 `ErrAnthropicValidation` 标记）：直接用 §2 逐字文案，**跳过敏感信息掩码与 "(request id: xxx)" 后缀追加**，保证逐字一致
 - **错误类型归一化**（`relaykit/types/error.go::ToClaudeError`，2aeea95bf）：Claude 路径出口的任何错误，其 type 都被强制落入官方集合——已是官方类型则原样保留（真上游 Anthropic 错误透传），否则按状态码推导，防止内部类型名（`new_api_error`、`openai_error`）或 `"<nil>"` 泄漏给客户端：
@@ -400,13 +371,13 @@ outer
 | 找到分组但无可用渠道（nil） | 涵盖"无能力行"与"有能力行但渠道不可用"（伪造快照） | 同上 |
 
 - 写出器：`middleware/utils.go::abortWithAnthropicNotFoundMessage`（404 + `not_found_error` + `req_` request_id + `request-id` 响应头）
-- 报文依据：platform.claude.com/docs/en/api/errors "Error shapes" 标准 404 报文（2026-09-18 核对）；sub2api 参考实现的 `Model %q is not available for this group` / `Model %q is not supported by any configured account in this group` 已废弃
+- 报文依据：platform.claude.com/docs/en/api/errors "Error shapes" 标准 404 报文（2026-09-18 核对）
 - 例外保留：OpenAI 原生入口（GET `/v1/models` 单模型查询、白名单中间件的 OpenAI 路径）仍是 `code: "model_not_found"`（OpenAI 惯例，不属于 Anthropic 对齐范围）
 - 上游识别逻辑（解析第三方上游返回的 `model_not_found`）不动——那是识别别人的报文
 
 ### 2.8 原始字节透传（501dce4db）
 
-问题：new-api 非透传模式会把请求经 `dto.ClaudeRequest` 结构体 round-trip，键序被重排（`max_tokens,messages,model` → `model,messages,max_tokens`；message 内 `content,role` → `role,content`），令按请求字节指纹应答的上游（e2e mock、部分观测系统）收到与 sub2api（原生 anthropic 转发原始字节、仅定向重写 model）不同的字节。
+问题：new-api 非透传模式会把请求经 `dto.ClaudeRequest` 结构体 round-trip，键序被重排（`max_tokens,messages,model` → `model,messages,max_tokens`；message 内 `content,role` → `role,content`），令按请求字节指纹应答的上游（e2e mock、部分观测系统）收到的字节与客户端原始请求不同。
 
 修法（`relay/claude_handler.go`）：
 - `anthropicForwardOriginalBody(c, transformed)`：当重构后的 JSON 与客户端原始字节**语义等价**时，转发原始字节（保留键序与结构体未建模的字段，如 `seed`）；
@@ -481,8 +452,7 @@ effort 分级表用更强的归一化（`normalizeEffortModelID`）：在上述�
 ## 4. 接线点（new-api 已实现）
 
 路由层（`router/relay-router.go`）：`POST /v1/messages` 与 `POST /v1/messages/count_tokens`
-都汇入 `controller.Relay(c, types.RelayFormatClaude)`——**单一挂载点覆盖两条入口**
-（等效于 sub2api 的双入口挂载要求 e62b16903）。
+都汇入 `controller.Relay(c, types.RelayFormatClaude)`——**单一挂载点覆盖两条入口**。
 
 `controller/relay.go::Relay` 内的挂载顺序（读完 body 之后、channel 选择之前）：
 
@@ -571,14 +541,14 @@ Go 回归套件（new-api，`go test ./relay/helper/... ./relay/... ./relaykit/t
 | 131073 | 400 同上（旧版二进制在这里才报 131072，可用来分辨部署版本新旧） |
 | 128000 | 200 正常出流 |
 
-排障经验：若 128001 被放行，先确认 ① 探测目标确实是跑了本分支二进制的实例（注意：new-api 移植版错误响应也已带 `req_` 前缀 request_id 且 error.type 已归一化为官方类型，不能再靠这两个特征区分 sub2api / new-api；改用 `GET /` 的版本号或 131073 探测分辨）；② 请求里的 model ID 是否在 R36 表内（表外 fail-open）；③ 部署的是否为新二进制（用 131073 探测：报 131072 = 旧版）。
+排障经验：若 128001 被放行，先确认 ① 探测目标确实是跑了本分支二进制的实例（用 `GET /` 的版本号分辨部署的二进制版本）；② 请求里的 model ID 是否在 R36 表内（表外 fail-open）；③ 部署的是否为新二进制（用 131073 探测：报 131072 = 旧版）。
 
 ---
 
-## 7. 移植注意事项（踩过的坑）
+## 7. 实现注意事项（踩过的坑）
 
 1. **文案逐字**：客户端（Claude Code 等）和部分上游按错误文案分支处理，标点/反引号都不能差。
-2. **Fable/Mythos 5.x 的 disabled**：官方文档与实测矛盾（文档 400，实测 200）。参考实现曾按实测放宽；new-api 移植版 2026-09-18 起按官方文档收紧为 400，代码注释已写明依据。
+2. **Fable/Mythos 5.x 的 disabled**：官方文档与实测矛盾（文档 400，实测 200）。早期版本曾按实测放宽；2026-09-18 起按官方文档收紧为 400，代码注释已写明依据。
 3. **prefill 判定**：只有"最后一条 assistant 消息含**文本**"才算 prefill；只含 tool_use 等结构化块的不算，放行给上游。
 4. **未知模型一律放行**（thinking.type、max_tokens 上限、fast mode 之外的未知项），宁可漏拦不可误杀。
 5. **count_tokens 豁免**：max_tokens 必填、budget<max 比较、签名校验三项都不适用。
